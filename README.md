@@ -90,14 +90,16 @@ Note: we intentionally keep training directional (source-fixed / target-trained)
 
 Anchors are meant to become shared logical junctions that all modes can pass through. At the same time, mode diversity (independent connection rules around those junctions) is essential, so we need to create local competition rather than globally separating modes by ID.
 
-We therefore restrict the InfoNCE denominator to the candidate partner-mode set associated with each anchor (a contracted/shared denominator over that set). This keeps anchors reusable across modes while making the model discriminate and specialize only the connections around the anchor. For efficiency, the denominator is Monte-Carlo approximated by sampling a small number of negative (mode, depth) pairs each step.
+We therefore restrict the InfoNCE denominator to the candidate partner-mode set associated with each anchor (a contracted/shared denominator over that set). This keeps anchors reusable across modes while making the model discriminate and specialize only the connections around the anchor. For efficiency, the denominator is Monte-Carlo approximated by sampling a small number of negative (mode, depth) pairs each step. We use a decoupled (positive-excluded) denominator.
 
 The goal is not global separation of mode IDs, but the emergence of diverse, junction-conditioned connection rules.
 
 
-## Forced assignment (cosine argmax)
+## Forced assignment
 
-In multi-mode training, forced assignment uses cosine similarity (graph-free) to match each anchor to a target (mode, depth) by argmax. For `K=2` anchors, assignment is without-replacement across anchors within each source mode (the two anchors must pick different target modes).
+In multi-mode training, forced assignment uses token-level cosine similarity (graph-free) to match each anchor to a target (mode, depth) by argmax. For each sample, we compare source/target hidden vectors at each answer-token position, compute cosine per position, and average those cosine values over valid answer tokens. For `K=2` anchors, assignment is without-replacement across anchors within each source mode (the two anchors must pick different target modes).
+
+Optionally, forced assignment also records top-k candidate targets per anchor for use as an extra positive in InfoNCE (`Config.fa_pos_topk`). Setting `fa_pos_topk=1` disables this and reverts to single-positive behavior.
 
 
 ## Anchor selection
@@ -115,12 +117,38 @@ We use a swap-based score inside InfoNCE. For one source (mode, anchor) query, d
 - `CE_native`: teacher-forced task CE of the target mode (detached baseline; per-sample and per-mode)
 
 Score (computed per candidate target; `CE_native` uses that candidate’s mode):
+
 `s = -log((CE_swap+eps)/(CE_native.detach()+eps))`
 
-Cosine-augmented score:
-`score = s + abs(s.detach) * cos(q_src, k_tgt)`
+We cap the swap score at 0 (so swap does not “beat” native in the score):
 
-where `q_src` is the pooled representation at the source (mode, anchor depth) and is detached (source-fixed), and `k_tgt` is the pooled representation at the candidate target (mode, depth). For negatives, the cosine term is treated as a constant (evaluated under `no_grad`).
+`s = clamp(s, max=0)`
+
+and use a detached gate:
+
+`w = (-s).detach * exp(s.detach)`
+
+Cosine-augmented scores:
+
+`score_pos = s + w * cos(q_src, k_tgt)`
+
+`score_neg = s_used + w_used * ReLU(cos(q_src, k_tgt))`
+
+where `q_src` and `k_tgt` are packed answer-token hidden states at the source / candidate target, and `cos(q_src, k_tgt)` means the average of token-wise cosine similarities over answer-token positions. As before, `q_src` is detached (source-fixed).
+
+For confusing negatives we allow swap-CE gradients only when:
+
+`s_neg > s_pos - tau`
+
+and we apply a hinge so pushing below the boundary does not help:
+
+`s_used = max(s_neg, s_pos.detach - tau)`
+
+`w_used = (-s_used).detach * exp(s_used.detach)`
+
+For other negatives, the swap-based part is effectively constant and only the cosine term carries gradients (via `k_tgt`); the cosine is passed through ReLU.
+
+If top-k candidates are recorded (`fa_pos_topk>=2`), we additionally sample one alternative from the top-k list and treat it as an extra positive in the NCE objective. The extra-positive candidate is sampled after excluding all partner modes in the contracted-denominator set \(N_m\); if no candidate remains, the sample falls back to single-positive. For this extra positive, `q_src` remains detached (source-fixed) while the target-side cosine term remains trainable. When the extra positive exists, the numerator aggregates the two positives with a soft-min so the weaker positive still trains.
 
 
 ## Files

@@ -15,6 +15,7 @@ from losses import ce_per_sample, forced_assignment_cosine, swap_ce_nce_loss, ta
 from utils import (
     aggregate_transition_counts_by_m,
     merge_transition_counts_by_mn,
+    save_config_csv,
     save_depth_alignment_maps,
     stringify_transition_counts_by_m,
     stringify_transition_counts_by_mn,
@@ -29,31 +30,30 @@ class Config:
     n_heads = 8
     depth = 13                 # number of depth steps (L)
     max_seq_len = 256
-    recurrent = True           # if True, repeat the same TransformerBlock `depth` times
+    recurrent = False          # if True, repeat the same TransformerBlock `depth` times
 
     ### multi-mode settings ###
     n_anchors = 2              # >=2
     anchor_candidates = [1, 3, 5, 7, 9, 11]  # None -> sample from all allowed depths; or list of allowed anchor depths (0-indexed)
 
     # NCE (used only when n_modes > 1)
-    lambda_nce = 0.02           # linearly ramp from 0 to this value between 10% and 20% of training steps
+    lambda_nce = 0.1           # NCE loss weight
     tau = 0.1                  # temperature for NCE logits (score / tau)
-    pos_gain = 1.1             # scale on positive term in NCE loss
-    pos_denom_weight = 1e-6    # 0.0=exclude positive from NCE denominator, 1.0=standard InfoNCE
+    fa_pos_topk = 4            # top-k candidate modes per anchor (for extra positive sampling)
     
     nce_exclude_first = 0      # NCE/assignment depth range: exclude first blocks
     nce_exclude_last = 1       # NCE/assignment depth range: exclude last blocks
-    nce_eps = 1e-6             # epsilon for score log-ratio: log((CE_native+eps)/(CE_swap+eps))
-    nce_batch_frac = 0.1       # fraction of batch used for swap-CE NCE evaluation
+    nce_batch_frac = 0.5       # target NCE batch fraction after the initial 1.0 -> decay over the first 10% of training
     nce_sources_per_step = 2   # number of (source mode, anchor) queries per step for NCE
-    nce_mc_neg = 2             # number of Monte-Carlo negative pairs per sample in the denominator
+    nce_n_neg_per_source = 2   # number of negative (mode,depth) pairs per sample (per source query)
+    nce_eps = 1e-6             # epsilon for score log-ratio: log((CE_native+eps)/(CE_swap+eps))
     ###########################
 
     # optimization
     batch_size = 128
     lr = 2e-4
     warmup_steps = 1000        # linear warmup steps, then cosine decay to 10% of lr
-    weight_decay = 1e-2
+    weight_decay = 0.1
     betas = (0.9, 0.98)
     clip_norm = 1.0
     label_smoothing = 0.05
@@ -70,35 +70,6 @@ class Config:
 
 # global constants
 IGNORE_INDEX = -100  # standard ignore index for CrossEntropyLoss
-
-
-def _config_to_flat_kv(cfg) -> dict:
-    out = {}
-    for k in dir(cfg):
-        if k.startswith("_"):
-            continue
-        try:
-            v = getattr(cfg, k)
-        except Exception:
-            continue
-        if callable(v):
-            continue
-        out[k] = v
-    return out
-
-
-def save_config_csv(path, *, args, cfg):
-    rows = []
-    for k, v in sorted(vars(args).items()):
-        rows.append(("args", str(k), str(v)))
-    for k, v in sorted(_config_to_flat_kv(cfg).items()):
-        rows.append(("config", str(k), str(v)))
-
-    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    with open(path, "w", newline="") as f:
-        w = csv.writer(f)
-        w.writerow(["scope", "key", "value"])
-        w.writerows(rows)
 
 
 # --- Char-level Tokenizer ---
@@ -278,12 +249,10 @@ def greedy_generate_answer(model, tokenizer, questions, device, mode_id=0, max_n
             dtype=torch.bfloat16,
             enabled=bool(use_amp) and device.type == "cuda",
         ):
-            logits, _ = model.forward_mode(
+            logits = model.forward_mode(
                 input_ids=input_ids,
                 mode_id=mode_id,
                 key_padding_mask=key_padding_mask,
-                answer_mask=None,
-                return_z_by_depth=False,
             ) # [B, L, V]
 
         # IMPORTANT: use each sample's last non-pad token (seq_lens - 1), not logits[:, -1].
@@ -683,20 +652,25 @@ def main():
     warmup_steps = int(min(max(int(cfg.warmup_steps or 0), 0), total_steps))
     min_lr_factor = 0.1  # decay to 10% of max lr
 
-    def ramp_10_20(step_idx_1based: int, target_value: float) -> float:
+    def nce_batch_frac_schedule(step_idx_1based: int, target_value: float) -> float:
         """
-        Linearly ramp from 0 to target_value between 10% and 20% of training steps.
+        Linearly decay from 1.0 to target_value between 0% and 10% of training steps,
+        then stay at target_value.
         """
+        tgt = float(target_value)
+        if not (0.0 < tgt <= 1.0):
+            raise ValueError(f"nce_batch_frac must satisfy 0 < nce_batch_frac <= 1.0. got {tgt}")
         s = int(step_idx_1based)
-        t0 = int(0.10 * float(total_steps))
-        t1 = int(0.20 * float(total_steps))
-        if total_steps <= 0 or s <= t0:
-            return 0.0
+        t1 = int(0.10 * float(total_steps))
+        if total_steps <= 0:
+            return tgt
+        if s <= 1:
+            return 1.0
         if s >= t1:
-            return float(target_value)
-        denom = float(max(t1 - t0, 1))
-        frac = float(s - t0) / denom
-        return float(target_value) * frac
+            return tgt
+        denom = float(max(t1 - 1, 1))
+        frac = float(s - 1) / denom
+        return 1.0 + frac * (tgt - 1.0)
 
     def lr_lambda(step_idx: int) -> float:
         # step_idx is scheduler step count starting at 0
@@ -722,16 +696,16 @@ def main():
     with (open(train_metrics_path, "w", newline="") as f_train, open(val_metrics_path, "w", newline="") as f_val):
         train_writer = csv.DictWriter(
             f_train,
-            fieldnames=["step", "loss_total", "loss_task", "loss_nce", "pos_ce", "score_pos", "score_neg", "pair_cos", "lr"],
+            fieldnames=["step", "loss_total", "loss_task", "loss_nce", "pos_ce", "pos2_ce", "neg_ce", "score_pos", "score_neg", "pair_cos", "lr"],
         )
         if use_multimode:
             val_fieldnames = (
-                ["step", "loss_total", "loss_task", "loss_nce", "pos_ce", "score_pos", "score_neg", "pair_cos"]
+                ["step", "loss_total", "loss_task", "loss_nce", "pos_ce", "pos2_ce", "neg_ce", "score_pos", "score_neg", "pair_cos"]
                 + ["val_best_mode", "val_best_acc", "val_vote_acc", "val_avg_acc"]
                 + [f"val_acc_m{m}" for m in range(n_modes)]
             )
         else:
-            val_fieldnames = ["step", "loss_total", "loss_task", "loss_nce", "pos_ce", "score_pos", "score_neg", "pair_cos", "val_acc"]
+            val_fieldnames = ["step", "loss_total", "loss_task", "loss_nce", "pos_ce", "pos2_ce", "neg_ce", "score_pos", "score_neg", "pair_cos", "val_acc"]
         val_writer = csv.DictWriter(f_val, fieldnames=val_fieldnames)
         train_writer.writeheader()
         val_writer.writeheader()
@@ -741,6 +715,8 @@ def main():
         sum_task = 0.0
         sum_nce = 0.0
         sum_pos_ce = 0.0
+        sum_pos2_ce = 0.0
+        sum_neg_ce = 0.0
         sum_score_pos = 0.0
         sum_score_neg = 0.0
         sum_pair_cos = 0.0
@@ -771,12 +747,10 @@ def main():
 
             with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=amp_enabled):
                 if not use_multimode:
-                    logits, _z = model.forward_mode(
+                    logits = model.forward_mode(
                         input_ids=input_ids,
                         mode_id=0,
                         key_padding_mask=key_padding_mask,
-                        answer_mask=answer_mask,
-                        return_z_by_depth=False,
                     )
                     loss_task = task_ce_loss(
                         logits,
@@ -786,17 +760,18 @@ def main():
                     )
                     loss_nce = logits.new_tensor(0.0)
                     pos_ce = 0.0
+                    pos2_ce = 0.0
+                    neg_ce = 0.0
                     score_pos = 0.0
                     score_neg = 0.0
                     pair_cos = 0.0
                     loss = loss_task
                 else:
-                    logits_by_mode, z_by_mode = model.forward_multi(
+                    logits_by_mode, h_answer_by_mode, answer_token_mask = model.forward_multi(
                         input_ids=input_ids,
                         key_padding_mask=key_padding_mask,
                         answer_mask=answer_mask,
-                        return_z_by_depth=True,
-                    )  # logits:[M,B,T,V], z:[M,L,B,D]
+                    )  # logits:[M,B,T,V], h_answer:[M,L,B,Ta,D], answer_token_mask:[B,Ta]
 
                     loss_task = task_ce_loss(
                         logits_by_mode,
@@ -812,12 +787,14 @@ def main():
                         anchor_pos.append([int(a), int(b)])
 
                     stats, assignments = forced_assignment_cosine(
-                        z_by_mode=z_by_mode,
+                        h_answer_by_mode=h_answer_by_mode,
+                        answer_token_mask=answer_token_mask,
                         anchor_pos=anchor_pos,
                         exclude_first=int(cfg.nce_exclude_first),
                         exclude_last=int(cfg.nce_exclude_last),
+                        fa_pos_topk=int(cfg.fa_pos_topk),
                     )
-                    pair_cos = float(stats.get("pair_cos_mean", 0.0))
+                    pair_cos = float(stats.get("pair_cos", 0.0))
 
                     for k, v in stats.get("partner_tuple_counts", {}).items():
                         tuple_counts[str(k)] = tuple_counts.get(str(k), 0) + int(v)
@@ -825,13 +802,16 @@ def main():
                         depth_hist[str(k)] = depth_hist.get(str(k), 0) + int(v)
                     merge_transition_counts_by_mn(transition_counts_by_mn, stats.get("transition_counts_by_mn", {}))
 
-                    w_nce = ramp_10_20(cur_step, float(cfg.lambda_nce))
+                    w_nce = float(cfg.lambda_nce)
+                    nce_batch_frac_eff = nce_batch_frac_schedule(cur_step, float(cfg.nce_batch_frac))
                     loss_nce = logits_by_mode.new_tensor(0.0)
                     pos_ce = 0.0
+                    pos2_ce = 0.0
+                    neg_ce = 0.0
                     score_pos = 0.0
                     score_neg = 0.0
                     if float(w_nce) > 0.0:
-                        # native CE baseline for the source mode (teacher-forced), used detached inside the loss
+                        # native CE baselines are indexed by each candidate target mode and used detached inside the loss
                         ce_native_by_mode = ce_per_sample(
                             logits_by_mode,
                             labels,
@@ -845,22 +825,23 @@ def main():
                             key_padding_mask=key_padding_mask,
                             n_modes=n_modes,
                             anchor_pos=anchor_pos,
-                            z_by_mode=z_by_mode,
+                            h_answer_by_mode=h_answer_by_mode,
+                            answer_token_mask=answer_token_mask,
                             assignments=assignments,
                             ce_native_by_mode=ce_native_by_mode,
                             n_anchors=int(cfg.n_anchors),
-                            nce_batch_frac=float(cfg.nce_batch_frac),
+                            nce_batch_frac=float(nce_batch_frac_eff),
                             nce_sources_per_step=int(cfg.nce_sources_per_step),
-                            nce_mc_neg=int(cfg.nce_mc_neg),
+                            nce_n_neg_per_source=int(cfg.nce_n_neg_per_source),
                             tau=float(cfg.tau),
                             eps=float(cfg.nce_eps),
-                            pos_gain=float(cfg.pos_gain),
-                            pos_denom_weight=float(cfg.pos_denom_weight),
                             ignore_index=IGNORE_INDEX,
                             label_smoothing=0.0,
                             ref_tensor=logits_by_mode,
                         )
                         pos_ce = float(nce_stats.get("pos_ce", 0.0))
+                        pos2_ce = float(nce_stats.get("pos2_ce", 0.0))
+                        neg_ce = float(nce_stats.get("neg_ce", 0.0))
                         score_pos = float(nce_stats.get("score_pos", 0.0))
                         score_neg = float(nce_stats.get("score_neg", 0.0))
 
@@ -880,6 +861,8 @@ def main():
             sum_task += float(loss_task.item())
             sum_nce += float(loss_nce.item())
             sum_pos_ce += float(pos_ce)
+            sum_pos2_ce += float(pos2_ce)
+            sum_neg_ce += float(neg_ce)
             sum_score_pos += float(score_pos)
             sum_score_neg += float(score_neg)
             sum_pair_cos += float(pair_cos)
@@ -892,6 +875,8 @@ def main():
                     "loss_task": float(loss_task.item()),
                     "loss_nce": float(loss_nce.item()),
                     "pos_ce": float(pos_ce),
+                    "pos2_ce": float(pos2_ce),
+                    "neg_ce": float(neg_ce),
                     "score_pos": float(score_pos),
                     "score_neg": float(score_neg),
                     "pair_cos": float(pair_cos),
@@ -904,6 +889,8 @@ def main():
                 mean_task = sum_task / float(max(interval_count, 1))
                 mean_nce = sum_nce / float(max(interval_count, 1))
                 mean_pos_ce = sum_pos_ce / float(max(interval_count, 1))
+                mean_pos2_ce = sum_pos2_ce / float(max(interval_count, 1))
+                mean_neg_ce = sum_neg_ce / float(max(interval_count, 1))
                 mean_score_pos = sum_score_pos / float(max(interval_count, 1))
                 mean_score_neg = sum_score_neg / float(max(interval_count, 1))
                 mean_pair_cos = sum_pair_cos / float(max(interval_count, 1))
@@ -940,13 +927,15 @@ def main():
                         "loss_task": round(mean_task, 4),
                         "loss_nce": round(mean_nce, 4),
                         "pos_ce": round(mean_pos_ce, 4),
+                        "pos2_ce": round(mean_pos2_ce, 4),
+                        "neg_ce": round(mean_neg_ce, 4),
                         "score_pos": round(mean_score_pos, 4),
                         "score_neg": round(mean_score_neg, 4),
                         "pair_cos": round(mean_pair_cos, 4),
                         "val_best_mode": int(best_mode_id),
                         "val_best_acc": float(best_acc),
                         "val_vote_acc": float(vote_acc),
-                        "val_avg_acc": float(sum(acc_by_mode) / float(max(len(acc_by_mode), 1))),
+                        "val_avg_acc": round(float(sum(acc_by_mode) / float(max(len(acc_by_mode), 1))), 4),
                     }
                     for m in range(n_modes):
                         row[f"val_acc_m{m}"] = float(acc_by_mode[m])
@@ -959,6 +948,8 @@ def main():
                             "loss_task": round(mean_task, 4),
                             "loss_nce": round(mean_nce, 4),
                             "pos_ce": round(mean_pos_ce, 4),
+                            "pos2_ce": round(mean_pos2_ce, 4),
+                            "neg_ce": round(mean_neg_ce, 4),
                             "score_pos": round(mean_score_pos, 4),
                             "score_neg": round(mean_score_neg, 4),
                             "pair_cos": round(mean_pair_cos, 4),
@@ -1022,6 +1013,8 @@ def main():
                 sum_task = 0.0
                 sum_nce = 0.0
                 sum_pos_ce = 0.0
+                sum_pos2_ce = 0.0
+                sum_neg_ce = 0.0
                 sum_score_pos = 0.0
                 sum_score_neg = 0.0
                 sum_pair_cos = 0.0

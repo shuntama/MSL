@@ -1,9 +1,39 @@
 import os
+import csv
 import numpy as np
 import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+
+
+def _config_to_flat_kv(cfg) -> dict:
+    out = {}
+    for k in dir(cfg):
+        if k.startswith("_"):
+            continue
+        try:
+            v = getattr(cfg, k)
+        except Exception:
+            continue
+        if callable(v):
+            continue
+        out[k] = v
+    return out
+
+
+def save_config_csv(path, *, args, cfg):
+    rows = []
+    for k, v in sorted(vars(args).items()):
+        rows.append(("args", str(k), str(v)))
+    for k, v in sorted(_config_to_flat_kv(cfg).items()):
+        rows.append(("config", str(k), str(v)))
+
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    with open(path, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["scope", "key", "value"])
+        w.writerows(rows)
 
 
 def merge_transition_counts_by_mn(dst, src):

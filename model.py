@@ -232,7 +232,7 @@ class MultiModeModel(nn.Module):
     Multi-mode decoder-only LM with fully independent per-mode blocks.
     - embeddings / pos embed / final LN / head are shared across modes
     - Transformer blocks are fully mode-specific
-    - returns per-mode logits and per-depth pooled representations z^(m)_j
+    - multi-mode forward returns per-mode logits and per-depth packed answer-token hidden states
     """
     def __init__(
         self,
@@ -287,74 +287,71 @@ class MultiModeModel(nn.Module):
         return tok + pos
 
     @staticmethod
-    def masked_mean_per_sample(h, mask):
-        """
-        h: [B,T,D]
-        mask: [B,T] True where included
-        returns: [B,D]
-        """
-        if mask is None:
-            return h.mean(dim=1)
-        w = mask.to(dtype=h.dtype).unsqueeze(-1)  # [B,T,1]
-        denom = w.sum(dim=1).clamp_min(1.0)  # [B,1]
-        return (h * w).sum(dim=1) / denom
-
-    @staticmethod
-    def masked_mean_per_sample_all_modes(h, mask):
+    def pack_answer_hidden_all_modes(h, answer_mask):
         """
         h: [M,B,T,D]
-        mask: [B,T] True where included
-        returns: [M,B,D]
+        answer_mask: [B,T] True at answer-token positions
+        returns:
+          packed_h: [M,B,Ta,D]
+          packed_mask: [B,Ta]
+        where Ta is the maximum number of answer tokens in the batch.
+        Answer tokens are packed left-to-right per sample; original token indices are not kept.
         """
-        if mask is None:
-            return h.mean(dim=2)
-        w = mask.to(dtype=h.dtype).unsqueeze(0).unsqueeze(-1)  # [1,B,T,1]
-        denom = w.sum(dim=2).clamp_min(1.0)  # [1,B,1]
-        return (h * w).sum(dim=2) / denom
+        M, B, T, D = h.shape
+        if answer_mask is None:
+            packed_mask = torch.ones((B, T), dtype=torch.bool, device=h.device)
+            return h, packed_mask
+        if answer_mask.shape != (B, T):
+            raise ValueError(f"answer_mask shape mismatch: got {tuple(answer_mask.shape)} expected {(B, T)}")
+
+        counts = answer_mask.to(torch.long).sum(dim=1)  # [B]
+        Ta = max(int(counts.max().item()), 1)
+        packed_h = h.new_zeros((M, B, Ta, D))
+
+        slot_idx = (answer_mask.to(torch.long).cumsum(dim=1) - 1).clamp_min(0)  # [B,T]
+        src = h * answer_mask.to(dtype=h.dtype).unsqueeze(0).unsqueeze(-1)
+        packed_h.scatter_add_(
+            2,
+            slot_idx.view(1, B, T, 1).expand(M, B, T, D),
+            src,
+        )
+        packed_mask = torch.arange(Ta, device=h.device).view(1, Ta) < counts.view(B, 1)
+        return packed_h, packed_mask
 
     def forward_mode(
         self,
         input_ids,
         mode_id=0,
         key_padding_mask=None,
-        answer_mask=None,
-        return_z_by_depth=True,
     ):
         if key_padding_mask is None and self.pad_id is not None:
             key_padding_mask = input_ids.eq(self.pad_id)  # [B,T]
 
         h = self._embed(input_ids)
-        z_by_depth = []
 
         if self.recurrent:
             blk = self.block
             for _ in range(self.depth):
                 h = blk.forward_mode(h, key_padding_mask=key_padding_mask, mode_id=int(mode_id))
-                if return_z_by_depth:
-                    z_by_depth.append(self.masked_mean_per_sample(h, answer_mask))
         else:
             for blk in self.blocks:
                 h = blk.forward_mode(h, key_padding_mask=key_padding_mask, mode_id=int(mode_id))
-                if return_z_by_depth:
-                    z_by_depth.append(self.masked_mean_per_sample(h, answer_mask))
 
         logits = self.head(self.ln_f(h))
-        if not return_z_by_depth:
-            return logits, None
-        return logits, torch.stack(z_by_depth, dim=0)  # [L,B,D]
+        return logits
 
     def forward_multi(
         self,
         input_ids,
         key_padding_mask=None,
         answer_mask=None,
-        return_z_by_depth=True,
     ):
         """
         Vectorized multi-mode forward (no Python loop over modes).
         Returns:
           logits_by_mode: [M,B,T,V]
-          z_by_mode: [M,L,B,D] if return_z_by_depth else None
+          h_answer_by_mode: [M,L,B,Ta,D]
+          answer_token_mask: [B,Ta]
         """
         if key_padding_mask is None and self.pad_id is not None:
             key_padding_mask = input_ids.eq(self.pad_id)  # [B,T]
@@ -365,26 +362,24 @@ class MultiModeModel(nn.Module):
         h0 = self._embed(input_ids)  # [B,T,D]
         h = h0.unsqueeze(0).expand(M, B, T, h0.size(-1))  # [M,B,T,D]
 
-        z_by_depth = []
+        h_answer_by_depth = []
+        answer_token_mask = None
         if self.recurrent:
             blk = self.block
             for _ in range(self.depth):
                 h = blk.forward_all_modes(h, key_padding_mask=key_padding_mask)
-                if return_z_by_depth:
-                    z_by_depth.append(self.masked_mean_per_sample_all_modes(h, answer_mask))  # [M,B,D]
+                packed_h, answer_token_mask = self.pack_answer_hidden_all_modes(h, answer_mask)
+                h_answer_by_depth.append(packed_h)  # [M,B,Ta,D]
         else:
             for blk in self.blocks:
                 h = blk.forward_all_modes(h, key_padding_mask=key_padding_mask)
-                if return_z_by_depth:
-                    z_by_depth.append(self.masked_mean_per_sample_all_modes(h, answer_mask))  # [M,B,D]
+                packed_h, answer_token_mask = self.pack_answer_hidden_all_modes(h, answer_mask)
+                h_answer_by_depth.append(packed_h)  # [M,B,Ta,D]
 
         logits_by_mode = self.head(self.ln_f(h))  # [M,B,T,V]
-        if not return_z_by_depth:
-            return logits_by_mode, None
-
-        z_stack = torch.stack(z_by_depth, dim=0)  # [L,M,B,D]
-        z_by_mode = z_stack.permute(1, 0, 2, 3).contiguous()  # [M,L,B,D]
-        return logits_by_mode, z_by_mode
+        h_answer_stack = torch.stack(h_answer_by_depth, dim=0)  # [L,M,B,Ta,D]
+        h_answer_by_mode = h_answer_stack.permute(1, 0, 2, 3, 4).contiguous()  # [M,L,B,Ta,D]
+        return logits_by_mode, h_answer_by_mode, answer_token_mask
 
     # --- Swap training helpers ---
 

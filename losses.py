@@ -83,24 +83,59 @@ def ce_per_sample(
     raise ValueError(f"unexpected logits shape: {tuple(logits.shape)}")
 
 
+def _masked_token_mean(x, token_mask):
+    # x: [...,Ta], token_mask: [B,Ta] or None
+    if token_mask is None:
+        return x.mean(dim=-1)
+    w = token_mask.to(dtype=x.dtype)
+    # Broadcast the per-sample token mask across any leading mode/depth/negative axes.
+    while w.dim() < x.dim():
+        w = w.unsqueeze(1)
+    denom = w.sum(dim=-1).clamp_min(1.0)
+    return (x * w).sum(dim=-1) / denom
+
+
+def _masked_token_cosine(q_tokens, k_tokens, token_mask, eps: float = 1e-8):
+    q = F.normalize(q_tokens, dim=-1, eps=float(eps))
+    k = F.normalize(k_tokens, dim=-1, eps=float(eps))
+    cos_tok = (q * k).sum(dim=-1)
+    return _masked_token_mean(cos_tok, token_mask)
+
+
+def _pairwise_masked_token_cosine(q_tokens, k_tokens, token_mask, eps: float = 1e-8):
+    q = F.normalize(q_tokens, dim=-1, eps=float(eps))
+    k = F.normalize(k_tokens, dim=-1, eps=float(eps))
+    cos_tok = torch.einsum("bmksd,bnjsd->bmknjs", q, k)
+    return _masked_token_mean(cos_tok, token_mask)
+
+
 def forced_assignment_cosine(
     *,
-    z_by_mode,   # [M, L, B, D]
+    h_answer_by_mode,   # [M, L, B, Ta, D]
+    answer_token_mask,  # [B, Ta]
     anchor_pos,  # list[list[int]] length M, each length K (=2)
     exclude_first: int = 0,
     exclude_last: int = 1,
+    fa_pos_topk: int = 1,
     eps: float = 1e-8,
 ):
     """
-    Cosine-similarity forced assignment (graph-free), with without-replacement across 2 anchors:
+    Token-level cosine forced assignment (graph-free), with without-replacement across 2 anchors:
       for each (b,m): n_assign[b,m,0] != n_assign[b,m,1]
+
+    Top-k candidate saving (for extra-positive sampling in NCE):
+      - fa_pos_topk=1: do not save top-k candidates (reverts to single-positive behavior)
+      - fa_pos_topk>1: save top-k candidate modes per (b,m,k), along with their best depths
+        (depth = argmax_j masked-mean token cosine for that candidate mode). For k=1, the best
+        mode from k=0 is excluded (without-replacement), so
+        topk_modes[...,1,0] != topk_modes[...,0,0].
 
     Returns:
       - stats: dict (partner_tuple_counts, depth_hist, transition_counts_by_mn, pair_cos)
       - assignments: dict with n_assign/j_assign/depth_start/L_keys
     """
-    device = z_by_mode.device
-    M, L, B, _D = z_by_mode.shape
+    device = h_answer_by_mode.device
+    M, L, B, Ta, D = h_answer_by_mode.shape
     depth_start = int(exclude_first)
     depth_end = int(L) - int(exclude_last)
     L_keys = int(depth_end - depth_start)
@@ -110,53 +145,82 @@ def forced_assignment_cosine(
     if int(K) != 2:
         raise NotImplementedError("forced_assignment_cosine currently supports K=2 only")
 
-    # pz: [B,M,L,D]
-    pz = z_by_mode.permute(2, 0, 1, 3).contiguous()
+    # ph: [B,M,L,Ta,D]
+    ph = h_answer_by_mode.permute(2, 0, 1, 3, 4).contiguous()
 
-    keys_raw = pz[:, :, depth_start:depth_end, :]  # [B,M,L_keys,D]
+    keys_raw = ph[:, :, depth_start:depth_end, :, :]  # [B,M,L_keys,Ta,D]
     keys = F.normalize(keys_raw.detach(), dim=-1, eps=float(eps))
 
     anchor_idx = torch.tensor(anchor_pos, dtype=torch.long, device=device)  # [M,K]
-    D = int(pz.size(-1))
-    q_raw = pz.gather(2, anchor_idx.view(1, M, K, 1).expand(B, M, K, D))  # [B,M,K,D]
+    q_raw = ph.gather(2, anchor_idx.view(1, M, K, 1, 1).expand(B, M, K, Ta, D))  # [B,M,K,Ta,D]
     q = F.normalize(q_raw.detach(), dim=-1, eps=float(eps))
 
     # sim[b,m,k,n,j] where n=mode, j in [0..L_keys-1]
-    sim = torch.einsum("bmkd,bnjd->bmknj", q, keys)  # cosine similarity
+    sim = _pairwise_masked_token_cosine(q, keys, answer_token_mask, eps=float(eps))
     diag = torch.eye(M, dtype=torch.bool, device=device).view(1, M, 1, M, 1)
     sim = sim.masked_fill(diag, float("-inf"))
 
     n_assign = torch.full((B, M, K), -1, dtype=torch.long, device=device)
     j_assign = torch.full((B, M, K), -1, dtype=torch.long, device=device)
 
+    topk = int(fa_pos_topk)
+    if topk < 1:
+        raise ValueError(f"fa_pos_topk must be >= 1. got {topk}")
+    if topk > int(M) - 1:
+        raise ValueError(f"fa_pos_topk must be <= n_modes-1 (= {int(M) - 1}). got {topk}")
+    topk_modes = None
+    topk_depths = None  # absolute depths (0-indexed)
+    if topk > 1:
+        topk_modes = torch.empty((B, M, K, topk), dtype=torch.long, device=device)
+        topk_depths = torch.empty((B, M, K, topk), dtype=torch.long, device=device)
+
     # Assign per mode (vectorized over batch).
     for m in range(M):
-        # anchor 0: global argmax over (n,j)
-        sim0 = sim[:, m, 0, :, :].reshape(B, M * L_keys)  # [B, M*L_keys]
+        # --- anchor 0 ---
+        # global argmax over (n,j)
+        sim0_full = sim[:, m, 0, :, :]  # [B,M,L_keys]
+        sim0 = sim0_full.reshape(B, M * L_keys)  # [B, M*L_keys]
         idx0 = sim0.argmax(dim=-1)  # [B]
         n0 = idx0 // L_keys
         j0 = idx0 % L_keys
         n_assign[:, m, 0] = n0
         j_assign[:, m, 0] = j0
 
-        # anchor 1: argmax over (n,j) with n != n0 (without-replacement across anchors)
-        sim1 = sim[:, m, 1, :, :].clone()  # [B,M,L_keys]
+        if topk_modes is not None:
+            S0 = sim0_full.max(dim=-1).values  # [B,M]
+            jbest0 = sim0_full.argmax(dim=-1)  # [B,M] in [0..L_keys-1]
+            cand0 = torch.topk(S0, k=topk, dim=-1).indices  # [B,topk]
+            depth0 = (depth_start + jbest0.gather(1, cand0)).to(torch.long)  # [B,topk] absolute
+            topk_modes[:, m, 0, :] = cand0
+            topk_depths[:, m, 0, :] = depth0
+
+        # --- anchor 1 ---
+        # argmax over (n,j) with n != n0 (without-replacement across anchors)
+        sim1_full = sim[:, m, 1, :, :].clone()  # [B,M,L_keys]
         ar = torch.arange(M, device=device).view(1, M, 1)
         mask_n0 = ar.eq(n0.view(B, 1, 1))
-        sim1 = sim1.masked_fill(mask_n0, float("-inf"))
-        sim1_flat = sim1.reshape(B, M * L_keys)
+        sim1_full = sim1_full.masked_fill(mask_n0, float("-inf"))
+        sim1_flat = sim1_full.reshape(B, M * L_keys)
         idx1 = sim1_flat.argmax(dim=-1)
         n1 = idx1 // L_keys
         j1 = idx1 % L_keys
         n_assign[:, m, 1] = n1
         j_assign[:, m, 1] = j1
 
+        if topk_modes is not None:
+            S1 = sim1_full.max(dim=-1).values  # [B,M]
+            jbest1 = sim1_full.argmax(dim=-1)  # [B,M]
+            cand1 = torch.topk(S1, k=topk, dim=-1).indices
+            depth1 = (depth_start + jbest1.gather(1, cand1)).to(torch.long)
+            topk_modes[:, m, 1, :] = cand1
+            topk_depths[:, m, 1, :] = depth1
+
     # Pair cosine similarity for chosen pairs.
-    keys_flat = keys.reshape(B, M * L_keys, D)  # [B,M*L_keys,D]
+    keys_flat = keys.reshape(B, M * L_keys, Ta, D)  # [B,M*L_keys,Ta,D]
     idx_flat = (n_assign * L_keys + j_assign).reshape(B, M * K)  # [B,M*K]
-    key_sel = keys_flat.gather(1, idx_flat.unsqueeze(-1).expand(B, M * K, D))  # [B,M*K,D]
-    q_flat = q.reshape(B, M * K, D)  # [B,M*K,D]
-    pair_cos = (q_flat * key_sel).sum(dim=-1).mean()
+    key_sel = keys_flat.gather(1, idx_flat.view(B, M * K, 1, 1).expand(B, M * K, Ta, D))  # [B,M*K,Ta,D]
+    q_flat = q.reshape(B, M * K, Ta, D)  # [B,M*K,Ta,D]
+    pair_cos = _masked_token_cosine(q_flat, key_sel, answer_token_mask, eps=float(eps)).mean()
 
     # Diagnostics.
     depth_hist = {}
@@ -195,7 +259,7 @@ def forced_assignment_cosine(
         "partner_tuple_counts": tuple_counts,
         "depth_hist": depth_hist,
         "transition_counts_by_mn": transition_counts_by_mn,
-        "pair_cos_mean": float(pair_cos.detach().cpu().item()),
+        "pair_cos": float(pair_cos.detach().cpu().item()),
     }
     assignments = {
         "n_assign": n_assign.detach(),
@@ -203,6 +267,9 @@ def forced_assignment_cosine(
         "depth_start": int(depth_start),
         "L_keys": int(L_keys),
     }
+    if topk_modes is not None and topk_depths is not None:
+        assignments["topk_modes"] = topk_modes.detach()
+        assignments["topk_depths"] = topk_depths.detach()
     return stats, assignments
 
 
@@ -288,42 +355,52 @@ def swap_ce_nce_loss(
     key_padding_mask,
     n_modes: int,
     anchor_pos,
-    z_by_mode,            # [M,L,B,D] pooled representations (for cosine term)
+    h_answer_by_mode,      # [M,L,B,Ta,D] packed answer-token hidden states (for cosine term)
+    answer_token_mask,     # [B,Ta]
     assignments: dict,
     ce_native_by_mode,     # [M,B]
     n_anchors: int,
     nce_batch_frac: float,
     nce_sources_per_step: int,
-    nce_mc_neg: int,
+    nce_n_neg_per_source: int,
     tau: float,
     eps: float,
-    pos_gain: float,
-    pos_denom_weight: float,
     ignore_index: int = -100,
     label_smoothing: float = 0.0,
     ref_tensor=None,
 ):
     """
-    Contracted-denominator NCE where the score is defined by swap functionality (+ cosine term):
-      CE_swap  : CE after swapping a source anchor hidden into a target stream and decoding
-      CE_native: native CE of the candidate target mode (teacher-forced), used as a detached baseline
+    Contracted-denominator NCE with a swap-CE score plus a cosine term.
 
-      s = -log((CE_swap+eps)/(CE_native.detach()+eps))
-        =  log(CE_native.detach()+eps) - log(CE_swap+eps)
+    For each candidate target (mode, depth), define:
 
-      score = s + |s.detach()| * cos(q_src, k_tgt)
+      s_raw = log(CE_native.detach + eps) - log(CE_swap + eps)
+      s     = clamp(s_raw, max=0)                     # s <= 0
+      w     = (-s).detach * exp(s.detach)             # gate (detached); 0 <= w <= 1/e and w <= |s|
 
-    In this implementation, CE_native is conditioned on the candidate mode:
-      - for pos, CE_native uses the paired target mode
-      - for neg, CE_native uses the sampled negative's mode
+    Scores:
 
-    Cosine term:
-      - q_src: pooled z at (m_src, anchor_depth), detached (source-fixed)
-      - k_tgt: pooled z at (mode, depth) candidate; for pos it keeps grad (target-trained)
-      - for neg, cosine is evaluated under no_grad to keep neg scores constant
+      score_pos = s + w * cos(q_src, k_tgt)
+      score_neg = s_used + w_used * ReLU(cos(q_src, k_tgt))
 
-    Negatives are Monte-Carlo approximations (nce_mc_neg) sampled from the contracted
-    denominator set and evaluated under no_grad (constant scores/logits).
+    Here cos averages cosine similarities over answer-token positions in the
+    packed answer-token hidden states (mean answer token cosine). q_src is detached (source-fixed); k_tgt follows the current
+    gradient policy for pos / pos2 / neg.
+
+    Extra positive (optional):
+      - If assignments include topk_modes/topk_depths with topk>=2, sample one alternative from
+        the top-k list after excluding all contracted-denominator partner modes N_m = n_assign[m_src,:].
+        (Some samples may have no remaining candidate; those fall back to single-positive.)
+      - For this extra positive, q_src remains detached (source-fixed) while k_tgt keeps gradients.
+      - When pos2 exists, the NCE numerator uses a soft-min aggregation over (pos1, pos2)
+        so the weaker positive continues to receive gradient.
+
+    Confusing negatives:
+      - First evaluate negatives graph-free to detect confusion: s_neg > s_pos - tau.
+      - Only confusing negatives recompute CE_swap with gradients.
+      - Apply a hinge so pushing below the boundary does not help:
+          s_used = max(s_neg, s_pos.detach - tau)
+        and compute w_used from s_used.
     """
     if ref_tensor is None:
         ref_tensor = input_ids
@@ -332,6 +409,8 @@ def swap_ce_nce_loss(
     j_assign = assignments["j_assign"]  # [B,M,K]
     depth_start = int(assignments["depth_start"])
     L_keys = int(assignments["L_keys"])
+    topk_modes_all = assignments.get("topk_modes", None)    # [B,M,K,topk] or None
+    topk_depths_all = assignments.get("topk_depths", None)  # [B,M,K,topk] or None
 
     Bcur = int(input_ids.size(0))
     n_sub = int(max(1, int(float(nce_batch_frac) * float(Bcur))))
@@ -345,23 +424,26 @@ def swap_ce_nce_loss(
     n_modes = int(n_modes)
     n_anchors = int(n_anchors)
     n_sources = int(max(1, int(nce_sources_per_step)))
-    n_neg = int(max(1, int(nce_mc_neg)))
+    n_neg = int(max(1, int(nce_n_neg_per_source)))
     tau = float(tau)
     eps = float(eps)
-    pos_gain = float(pos_gain)
-    pos_denom_weight = float(pos_denom_weight)
-
     # Baseline CE is detached (per mode, per sample) to prevent score hacking.
     ce_native_sub = ce_native_by_mode.index_select(1, perm).detach()  # [M,n_sub]
 
-    # Pooled representations for cosine term, restricted to the NCE sub-batch.
-    # z_sub: [M,L,n_sub,D]
-    z_sub = z_by_mode.index_select(2, perm)
-    Mz, Lz, _Bs, Dz = z_sub.shape
-    if int(Mz) != int(n_modes):
-        raise ValueError(f"z_by_mode first dim mismatch: got {int(Mz)} expected {int(n_modes)}")
-    # z_flat[b, m*L + d] -> [D]
-    z_flat = z_sub.permute(2, 0, 1, 3).contiguous().view(n_sub, int(n_modes) * int(Lz), int(Dz))  # [n_sub,M*L,D]
+    # Packed answer-token hidden states for the cosine term, restricted to the NCE sub-batch.
+    # h_answer_sub: [M,L,n_sub,Ta,D]
+    h_answer_sub = h_answer_by_mode.index_select(2, perm)
+    answer_token_mask_sub = answer_token_mask.index_select(0, perm)
+    Mh, Lh, _Bs, Ta, Dh = h_answer_sub.shape
+    if int(Mh) != int(n_modes):
+        raise ValueError(f"h_answer_by_mode first dim mismatch: got {int(Mh)} expected {int(n_modes)}")
+    # h_answer_flat[b, m*L + d] -> [Ta,D]
+    h_answer_flat = h_answer_sub.permute(2, 0, 1, 3, 4).contiguous().view(
+        n_sub,
+        int(n_modes) * int(Lh),
+        int(Ta),
+        int(Dh),
+    )  # [n_sub,M*L,Ta,D]
 
     # Sample (source mode, anchor index) queries without replacement within this step.
     mk_count = int(n_modes) * int(n_anchors)
@@ -378,8 +460,11 @@ def swap_ce_nce_loss(
     sum_score_pos = ref_tensor.new_tensor(0.0)
     sum_score_neg = ref_tensor.new_tensor(0.0)
     sum_pos_ce = ref_tensor.new_tensor(0.0)
+    sum_pos2_ce = ref_tensor.new_tensor(0.0)
+    sum_neg_ce = ref_tensor.new_tensor(0.0)
     cnt_pos = 0
     cnt_neg = 0
+    cnt_pos2 = 0
     for si in range(n_sources):
         m_src = int(mk_sel[si, 0].item())
         k_idx = int(mk_sel[si, 1].item())
@@ -403,20 +488,77 @@ def swap_ce_nce_loss(
             label_smoothing=float(label_smoothing),
             ref_tensor=ref_tensor,
         )  # [n_sub]
-        sum_pos_ce = sum_pos_ce + ce_pos.mean()
+        sum_pos_ce = sum_pos_ce + ce_pos.mean().detach()
 
         # Target-mode baseline (detached): base_pos[b] = CE_native[target_mode_pos[b], b]
         base_pos = ce_native_sub.gather(0, pos_modes.view(1, n_sub)).squeeze(0).to(dtype=torch.float32)  # [n_sub]
-        score_pos = torch.log(base_pos + eps) - torch.log(ce_pos + eps)  # [n_sub]
-        # Cosine term: q is source-fixed (detach), k is target-trained.
-        q_src = z_sub[int(m_src), int(src_depth), :, :].detach().to(dtype=torch.float32)  # [n_sub,D]
-        pos_idx_flat = (pos_modes.to(torch.long) * int(Lz) + pos_depths.to(torch.long)).view(n_sub, 1, 1)
-        k_pos = z_flat.gather(1, pos_idx_flat.expand(n_sub, 1, int(Dz))).squeeze(1).to(dtype=torch.float32)  # [n_sub,D]
-        cos_pos = F.cosine_similarity(q_src, k_pos, dim=-1, eps=1e-8)  # [n_sub]
-        score_pos = score_pos + score_pos.detach().abs() * cos_pos
+        s_raw_pos = torch.log(base_pos + eps) - torch.log(ce_pos + eps)  # [n_sub]
+        s_pos = torch.clamp(s_raw_pos, max=0.0)  # s_pos <= 0
+        w_pos = (-s_pos).detach() * torch.exp(s_pos.detach())  # w(s) = (-s)*exp(s) for s<=0; bounded in [0, 1/e] and also <= |s|
+        # Token-level cosine term: q is source-fixed (detach), k is target-trained.
+        q_src = h_answer_sub[int(m_src), int(src_depth), :, :, :].detach().to(dtype=torch.float32)  # [n_sub,Ta,D]
+        pos_idx_flat = (pos_modes.to(torch.long) * int(Lh) + pos_depths.to(torch.long)).view(n_sub, 1, 1, 1)
+        k_pos = h_answer_flat.gather(1, pos_idx_flat.expand(n_sub, 1, int(Ta), int(Dh))).squeeze(1).to(dtype=torch.float32)  # [n_sub,Ta,D]
+        cos_pos = _masked_token_cosine(q_src, k_pos, answer_token_mask_sub, eps=1e-8)  # [n_sub]
+        score_pos = s_pos + w_pos * cos_pos
         pos_logit = score_pos / tau
-        sum_score_pos = sum_score_pos + score_pos.mean()
+        sum_score_pos = sum_score_pos + score_pos.mean().detach()
         cnt_pos += 1
+
+        # Extra positive: sample one alternative from stored top-k candidates, excluding
+        # all partner modes in the contracted denominator set N_m = n_assign[:, m_src, :].
+        pos2_logit = None
+        if topk_modes_all is not None and topk_depths_all is not None:
+            topk_modes_sub = topk_modes_all.index_select(0, perm)[:, m_src, k_idx, :]    # [n_sub,topk]
+            topk_depths_sub = topk_depths_all.index_select(0, perm)[:, m_src, k_idx, :]  # [n_sub,topk] absolute
+            topk_size = int(topk_modes_sub.size(1))
+            if topk_size >= 2:
+                # Partner modes for this source mode (per sample): [n_sub,K]
+                N_m_pos = n_assign.index_select(0, perm)[:, m_src, :]
+                # Allowed indices among top-k: exclude any mode in N_m_pos (including the best pos mode).
+                is_partner = topk_modes_sub.unsqueeze(-1).eq(N_m_pos.unsqueeze(1)).any(dim=-1)  # [n_sub,topk]
+                allowed = (~is_partner).to(dtype=torch.float32)  # [n_sub,topk]
+                has_any = allowed.sum(dim=1).gt(0)
+                if bool(has_any.any()):
+                    has_idx = torch.nonzero(has_any, as_tuple=False).squeeze(1)  # [n_has]
+                    # Sample one allowed index per row (without replacement is implicit since we pick one).
+                    sampled = torch.multinomial(allowed[has_any], num_samples=1, replacement=False).squeeze(1)  # [n_has]
+                    pos2_modes = topk_modes_sub[has_any].gather(1, sampled.view(-1, 1)).squeeze(1)   # [n_has]
+                    pos2_depths = topk_depths_sub[has_any].gather(1, sampled.view(-1, 1)).squeeze(1) # [n_has]
+
+                    # Compute CE/scores only for rows where an extra positive exists.
+                    ce_pos2 = _swap_ce_to_targets(
+                        model=model,
+                        input_ids=input_sub.index_select(0, has_idx),
+                        labels=labels_sub.index_select(0, has_idx),
+                        key_padding_mask=kpm_sub.index_select(0, has_idx),
+                        h_src=h_src.index_select(0, has_idx),
+                        tgt_modes=pos2_modes,
+                        tgt_depths=pos2_depths,
+                        ignore_index=int(ignore_index),
+                        label_smoothing=float(label_smoothing),
+                        ref_tensor=ref_tensor,
+                    )  # [n_has]
+                    sum_pos2_ce = sum_pos2_ce + ce_pos2.mean().detach()
+                    cnt_pos2 += 1
+
+                    ce_native_sub2 = ce_native_sub[:, has_any]  # [M,n_has]
+                    n_has = int(pos2_modes.size(0))
+                    base_pos2 = ce_native_sub2.gather(0, pos2_modes.view(1, n_has)).squeeze(0).to(dtype=torch.float32)  # [n_has]
+                    s_raw_pos2 = torch.log(base_pos2 + eps) - torch.log(ce_pos2 + eps)  # [n_has]
+                    s_pos2 = torch.clamp(s_raw_pos2, max=0.0)  # s_pos2 <= 0
+                    w_pos2 = (-s_pos2).detach() * torch.exp(s_pos2.detach())
+                    # Extra pos cosine: source-fixed, target-trained.
+                    q_src2 = q_src.index_select(0, has_idx)
+                    h_answer_flat2 = h_answer_flat.index_select(0, has_idx)
+                    answer_token_mask_sub2 = answer_token_mask_sub.index_select(0, has_idx)
+                    pos2_idx_flat = (pos2_modes.to(torch.long) * int(Lh) + pos2_depths.to(torch.long)).view(n_has, 1, 1, 1)
+                    k_pos2 = h_answer_flat2.gather(1, pos2_idx_flat.expand(n_has, 1, int(Ta), int(Dh))).squeeze(1).to(dtype=torch.float32)
+                    cos_pos2 = _masked_token_cosine(q_src2, k_pos2, answer_token_mask_sub2, eps=1e-8)  # [n_has]
+                    score_pos2 = s_pos2 + w_pos2 * cos_pos2
+                    pos2_logit_full = pos_logit.new_full((n_sub,), float("-inf"))
+                    pos2_logit_full.index_copy_(0, has_idx, score_pos2 / tau)
+                    pos2_logit = pos2_logit_full
 
         # Contracted denominator modes (two partner modes for the source mode, per sample)
         N_m = n_assign.index_select(0, perm)[:, m_src, :]  # [n_sub,K]
@@ -434,7 +576,7 @@ def swap_ce_nce_loss(
         n_pairs = int(pair_modes.size(1))
         avail = n_pairs - mask_pos.sum(dim=1)
         if bool((avail < int(n_neg)).any()):
-            raise ValueError(f"nce_mc_neg ({n_neg}) exceeds available unique (mode, depth) negatives in contracted denominator")
+            raise ValueError(f"nce_n_neg_per_source ({n_neg}) exceeds available unique (mode, depth) negatives in contracted denominator")
 
         scores = torch.rand((n_sub, n_pairs), device=device)
         scores = scores.masked_fill(mask_pos, -1.0)
@@ -473,24 +615,87 @@ def swap_ce_nce_loss(
             .squeeze(0)
             .to(dtype=torch.float32)
         )  # [n_sub,n_neg]
-        score_neg = torch.log(base_neg + eps) - torch.log(ce_neg + eps)
-        # Cosine term for negatives is treated as constant (no_grad) to match "neg score no_grad".
-        with torch.no_grad():
-            neg_idx_flat = (neg_modes.to(torch.long) * int(Lz) + neg_depths.to(torch.long)).view(n_sub, n_neg, 1)
-            k_neg = z_flat.gather(1, neg_idx_flat.expand(n_sub, n_neg, int(Dz))).to(dtype=torch.float32)  # [n_sub,n_neg,D]
-            q_rep = q_src.view(n_sub, 1, int(Dz)).expand(n_sub, n_neg, int(Dz))
-            cos_neg = F.cosine_similarity(q_rep, k_neg, dim=-1, eps=1e-8)  # [n_sub,n_neg]
-        score_neg = score_neg + score_neg.detach().abs() * cos_neg
+
+        # Neg: allow swap-CE gradients only for "confusing" negatives, defined by:
+        #   s_neg > s_pos - tau
+        # Confusion detection uses a graph-free (no_grad) estimate.
+        s_raw_neg_const = (torch.log(base_neg + eps) - torch.log(ce_neg + eps)).detach()  # [n_sub,n_neg]
+        s_neg_const = torch.clamp(s_raw_neg_const, max=0.0)  # <= 0
+        conf = s_neg_const > (s_pos.detach().view(n_sub, 1) - float(tau))  # [n_sub,n_neg] boolean
+
+        # Recompute CE_swap with gradients ONLY for confusing negatives and scatter-update.
+        ce_neg_const_flat = ce_neg.reshape(-1)  # [n_sub*n_neg] constant
+        if bool(conf.any()):
+            conf_idx = torch.nonzero(conf.reshape(-1), as_tuple=False).squeeze(1)  # [Nc]
+            # select confusing instances from the already-built flat tensors
+            input_conf = input_flat.index_select(0, conf_idx)
+            labels_conf = labels_flat.index_select(0, conf_idx)
+            kpm_conf = kpm_flat.index_select(0, conf_idx)
+            h_src_conf = h_src_flat.index_select(0, conf_idx)
+            tgt_modes_conf = neg_modes_flat.index_select(0, conf_idx)
+            tgt_depths_conf = neg_depths_flat.index_select(0, conf_idx)
+
+            ce_neg_conf = _swap_ce_to_targets(
+                model=model,
+                input_ids=input_conf,
+                labels=labels_conf,
+                key_padding_mask=kpm_conf,
+                h_src=h_src_conf,
+                tgt_modes=tgt_modes_conf,
+                tgt_depths=tgt_depths_conf,
+                ignore_index=int(ignore_index),
+                label_smoothing=float(label_smoothing),
+                ref_tensor=ref_tensor,
+            )  # [Nc] (grad-enabled)
+
+            ce_base = ce_neg_const_flat.index_select(0, conf_idx)  # [Nc] constant
+            delta = ce_neg_conf - ce_base
+            update = torch.zeros_like(ce_neg_const_flat)
+            update.index_add_(0, conf_idx, delta)
+            ce_neg_all_flat = ce_neg_const_flat + update
+        else:
+            ce_neg_all_flat = ce_neg_const_flat
+
+        ce_neg_all = ce_neg_all_flat.view(n_sub, n_neg)  # [n_sub,n_neg]
+        sum_neg_ce = sum_neg_ce + ce_neg_all.mean().detach()
+        s_raw_neg = torch.log(base_neg + eps) - torch.log(ce_neg_all + eps)  # grad only for confusing negs
+        s_neg = torch.clamp(s_raw_neg, max=0.0)  # s_neg <= 0
+        # Hinge so pushing s_neg below the boundary does not help: s_used = max(s_neg, s_pos - tau)
+        boundary = (s_pos.detach().view(n_sub, 1) - float(tau))  # [n_sub,1]
+        s_used = torch.maximum(s_neg, boundary)                  # [n_sub,n_neg]
+        w_neg = (-s_used).detach() * torch.exp(s_used.detach())
+        neg_idx_flat = (neg_modes.to(torch.long) * int(Lh) + neg_depths.to(torch.long)).view(n_sub, n_neg, 1, 1)
+        k_neg = h_answer_flat.gather(1, neg_idx_flat.expand(n_sub, n_neg, int(Ta), int(Dh))).to(dtype=torch.float32)  # [n_sub,n_neg,Ta,D]
+        q_rep = q_src.view(n_sub, 1, int(Ta), int(Dh)).expand(n_sub, n_neg, int(Ta), int(Dh))  # q_src is detached
+        cos_neg = _masked_token_cosine(q_rep, k_neg, answer_token_mask_sub, eps=1e-8)  # [n_sub,n_neg]
+        cos_neg_relu = cos_neg.clamp_min(0.0)
+        score_neg = s_used + w_neg * cos_neg_relu
         neg_logits = score_neg / tau
-        sum_score_neg = sum_score_neg + score_neg.mean()
+        sum_score_neg = sum_score_neg + score_neg.mean().detach()
         cnt_neg += 1
 
         den_neg = torch.logsumexp(neg_logits, dim=-1)
-        if pos_denom_weight <= 0.0:
-            den = den_neg
+        if pos2_logit is None:
+            pos_num = pos_logit
         else:
-            den = torch.logaddexp(den_neg, pos_logit + math.log(pos_denom_weight))
-        loss = den - pos_logit * pos_gain
+            # Numerator uses a soft-min over positives so the weaker positive still trains.
+            # (If pos2 is missing for some samples, it is -inf and we fall back to pos1.)
+            pos1g = pos_logit
+            pos2g = pos2_logit
+            pos2_exists = torch.isfinite(pos2_logit)  # [n_sub]
+            pos_num = pos1g
+            if bool(pos2_exists.any()):
+                idx = torch.nonzero(pos2_exists, as_tuple=False).squeeze(1)
+                a = pos1g.index_select(0, idx)
+                b = pos2g.index_select(0, idx)
+                # LogSumExp soft-min with beta=1: softmin(a,b) = -logsumexp(-a, -b)
+                softmin = -torch.logsumexp(torch.stack([-a, -b], dim=-1), dim=-1)  # [n]
+                pos_num = pos1g.clone()
+                pos_num.index_copy_(0, idx, softmin)
+
+        # Decoupled NCE: do not include positives in the denominator.
+        den = den_neg
+        loss = den - pos_num
         total = total + loss.mean()
 
     loss_nce = total / float(n_sources)
@@ -498,5 +703,7 @@ def swap_ce_nce_loss(
         "score_pos": float((sum_score_pos / float(max(cnt_pos, 1))).detach().cpu().item()),
         "score_neg": float((sum_score_neg / float(max(cnt_neg, 1))).detach().cpu().item()),
         "pos_ce": float((sum_pos_ce / float(max(cnt_pos, 1))).detach().cpu().item()),
+        "pos2_ce": float((sum_pos2_ce / float(max(cnt_pos2, 1))).detach().cpu().item()) if cnt_pos2 > 0 else 0.0,
+        "neg_ce": float((sum_neg_ce / float(max(cnt_neg, 1))).detach().cpu().item()),
     }
     return loss_nce, stats
